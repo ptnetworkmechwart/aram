@@ -17,6 +17,7 @@ const Energy = (() => {
   };
   const clean = n => Math.round(n*1e8)/1e8;
   const numeric = n => Number.isFinite(n) && n>=0 && n<1e9 && Math.abs(n*1000-Math.round(n*1000))<0.0002;
+  const forint = n => Number.isInteger(n) && n>=0 && n<1e9;
   function verify(s) {
     if (!s || s.version!==1 || !numeric(s.monthly) || s.monthly<=0 ||
         !['calendar','meter'].includes(s.mode) || !Array.isArray(s.readings) || !Array.isArray(s.bills)) {
@@ -36,7 +37,12 @@ const Energy = (() => {
       if (!b||!valid(b.start)||!valid(b.end)||b.end<b.start||!numeric(b.open)||!numeric(b.close)||b.open>b.close) {
         throw Error('Ellenőrizd az időszakot és a két számlázott óraállást.');
       }
-      return {start:b.start,end:b.end,open:b.open,close:b.close};
+      const bill={start:b.start,end:b.end,open:b.open,close:b.close};
+      if(b.totalFt!=null){
+        if(!forint(b.totalFt))throw Error('A számla összegét egész forintban add meg.');
+        bill.totalFt=b.totalFt;
+      }
+      return bill;
     }).sort((a,b)=>a.start.localeCompare(b.start));
     if (bills.some((b,i)=>i && bills[i-1].end>=b.start)) throw Error('Ez az időszak átfed egy már rögzített számlával.');
     let next=null;
@@ -44,7 +50,54 @@ const Energy = (() => {
       if(!valid(s.next.start)||!valid(s.next.end)||s.next.start>s.next.end) throw Error('A várható leolvasási időszak hibás.');
       next={start:s.next.start,end:s.next.end};
     }
-    return {version:1,monthly:s.monthly,mode:s.mode,readings,bills,next};
+    const state={version:1,monthly:s.monthly,mode:s.mode,readings,bills,next};
+    if(s.credits!=null){
+      if(!Array.isArray(s.credits))throw Error('Hibás részszámlaösszeg.');
+      const dates=new Set();
+      state.credits=s.credits.map(c=>{
+        if(!c||!valid(c.start)||dates.has(c.start)||!forint(c.totalFt))throw Error('Hibás éves befizetés.');
+        dates.add(c.start);
+        return {start:c.start,totalFt:c.totalFt};
+      });
+    }
+    return state;
+  }
+  // OPUS TITÁSZ A1, bruttó forint. A havi számlán a nettó díjsorok külön kerekítődnek.
+  const tariff=Object.freeze({low:35.293,high:70.104,base:153.035,limit:2523});
+  function installment(b){
+    if(b.totalFt!=null)return b.totalFt;
+    const qty=clean(b.close-b.open);
+    const net=[4.39,3.39,20.01].reduce((sum,price)=>sum+Math.round(qty*price+1e-8),Math.round(120.5));
+    return Math.round(net*1.27);
+  }
+  // Az aktuális készülék bejegyzései és beállításai elsőbbséget élveznek.
+  function combine(current,incoming){
+    const readings=new Map(current.readings.map(r=>[r.date,r]));
+    const bills=new Map(current.bills.map(b=>[b.start,b]));
+    const credits=new Map((current.credits||[]).map(c=>[c.start,c]));
+    let conflicts=0;
+    for(const r of incoming.readings){
+      const prev=readings.get(r.date);
+      if(!prev)readings.set(r.date,r);
+      else if(prev.value!==r.value)conflicts++;
+      else if(r.annual&&!prev.annual)readings.set(r.date,r);
+    }
+    for(const b of incoming.bills){
+      const prev=bills.get(b.start);
+      if(!prev)bills.set(b.start,b);
+      else if(prev.end!==b.end||prev.open!==b.open||prev.close!==b.close)conflicts++;
+      else if(b.totalFt!=null){
+        if(prev.totalFt==null)bills.set(b.start,b);
+        else if(prev.totalFt!==b.totalFt)conflicts++;
+      }
+    }
+    for(const c of incoming.credits||[]){
+      if(!credits.has(c.start))credits.set(c.start,c);
+      else if(credits.get(c.start).totalFt!==c.totalFt)conflicts++;
+    }
+    const state=verify({...current,readings:[...readings.values()],bills:[...bills.values()],
+      next:current.next??incoming.next,credits:[...credits.values()]});
+    return {state,conflicts};
   }
   function model(state) {
     const list=state.readings.map(r=>({...r,t:day(r.date)}));
@@ -122,8 +175,41 @@ const Energy = (() => {
       const recent=usage(last.t-29,last.t);
       return {avg:recent.avg,days:recent.days,amount:recent.avg*(end-last.t)};
     }
-    return {first,last,list,anchors,at,usage,monthly,bill,bounds,annual,forecast};
+    // A pénzbeli előrejelzés a leolvasási ciklust követi, a kWh-céltól függetlenül.
+    function settlement(ref) {
+      if(!last)return null;
+      const seen=Math.min(ref,last.t);
+      const anchor=anchors.filter(r=>r.t<seen).at(-1);
+      if(!anchor || seen-anchor.t>450)return null;
+      const start=anchor.t;
+      const closing=anchors.find(r=>r.t>start && r.t-start<=450);
+      const end=closing?.t??Math.max(anniversary(start,year(start)+1),seen);
+      const consumed=clean(at(seen).n-anchor.value);
+      const avg=consumed/(seen-start);
+      const amountAt=t=>t<=seen?at(t).n-anchor.value:consumed+avg*(t-seen);
+      const amount=amountAt(end);
+      // A kedvezmény augusztus 1-jén indul újra. Egyik évből sem viszünk át keretet.
+      let high=0;
+      for(let from=start;from<end;){
+        const y=year(from+1)+(iso(from+1).slice(5)>='08-01'?1:0);
+        const july=day(y+'-07-31'),to=Math.min(end,july);
+        const limit=tariff.limit*(to-from)/(july-day((y-1)+'-07-31'));
+        high+=Math.max(0,amountAt(to)-amountAt(from)-limit);
+        from=to;
+      }
+      const cost=Math.round((amount-high)*tariff.low+high*tariff.high+tariff.base*12);
+      const partials=state.bills.filter(b=>day(b.start)>start && day(b.end)<=end);
+      const recorded=partials.reduce((s,b)=>s+installment(b),0);
+      const missing=Math.max(0,11-partials.length);
+      const repeated=partials.length?installment(partials.at(-1)):null;
+      const estimated=repeated===null?null:recorded+missing*repeated;
+      const override=state.credits?.find(c=>c.start===anchor.date)?.totalFt;
+      const credit=override??estimated;
+      return {start,end,seen,consumed,avg,amount,high,cost,credit,override,recorded,missing,repeated,
+        estimated,count:partials.length,closed:closing?.t===seen,net:credit===null?null:credit-cost};
+    }
+    return {first,last,list,anchors,at,usage,monthly,bill,bounds,annual,forecast,settlement};
   }
-  return {day,iso,year,month,monthStart,monthEnd,valid,shift,clean,verify,model};
+  return {day,iso,year,month,monthStart,monthEnd,valid,shift,clean,verify,model,tariff,installment,combine};
 })();
 if(typeof module!=='undefined') module.exports=Energy;

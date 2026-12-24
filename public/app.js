@@ -89,28 +89,113 @@ function persist(next) {
   data=checked;stored=raw;
   $('#warning').hidden=true;
 }
+const standalone=!!(navigator.standalone||window.matchMedia?.('(display-mode: standalone)').matches);
+const appleMobile=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const hasData=()=>!!(data.readings.length||data.bills.length);
+function decodeJournal(text) {
+  const clean=text.trim();
+  if(clean.length>10000000)throw Error();
+  if(clean.startsWith('{'))return Energy.verify(JSON.parse(clean));
+  const match=clean.match(/^(?:https?:\/\/[^\s#]+)?#naplo=([A-Za-z0-9_=-]+)$/);
+  if(!match)throw Error();
+  const raw=JSON.parse(atob(match[1].replace(/-/g,'+').replace(/_/g,'/')));
+  if(!Array.isArray(raw))return Energy.verify(raw);
+  const [v,monthly,rows,bills,next]=raw;
+  const unpack=n=>String(n).replace(/^(\d{4})(\d\d)(\d\d)$/,'$1-$2-$3');
+  return Energy.verify({version:v,monthly,mode:'meter',
+    readings:rows.map(([t,n,a])=>({date:unpack(t),value:n,annual:a===1})),
+    bills:bills.map(([a,b,x,y,totalFt])=>({start:unpack(a),end:unpack(b),open:x,close:y,totalFt})),
+    next:next?{start:unpack(next[0]),end:unpack(next[1])}:null
+  });
+}
 function readSeed() {
-  // A személyre szabott hivatkozás töredékét a böngésző helyben dolgozza fel.
-  if (!location.hash.startsWith('#naplo=')) return;
+  if(!location.hash.startsWith('#naplo=')||locked)return;
   try {
-    const payload=location.hash.slice(7);
-    if(payload.length>8000)throw Error();
-    const [v,monthly,rows,bills,next]=JSON.parse(atob(payload.replace(/-/g,'+').replace(/_/g,'/')));
-    const unpack=n=>String(n).replace(/^(\d{4})(\d\d)(\d\d)$/,'$1-$2-$3');
-    const seed=Energy.verify({version:v,monthly,mode:'meter',
-      readings:rows.map(([t,n,a])=>({date:unpack(t),value:n,annual:a===1})),
-      bills:bills.map(([a,b,x,y])=>({start:unpack(a),end:unpack(b),open:x,close:y})),
-      next:next?{start:unpack(next[0]),end:unpack(next[1])}:null
-    });
-    if(!stored && !locked) {
+    const seed=decodeJournal(location.hash);
+    if(!stored){
       persist(seed);
-      toast('A kezdő óraállások és a számla betöltve.');
-    } else if(!locked && !data.readings.length && !data.bills.length) {
+      toast('Napló betöltve');
+    } else if(hasData() && data.readings.length<2 && seed.readings.length>=2){
+      offerMerge(seed);
+    } else if(!hasData()&&!standalone){
       pending=seed;
       confirmRestore();
     }
-    if(!locked)history.replaceState(null,'',location.pathname);
+    // Az iOS a telepítéskor az oldal címét is használhatja az alkalmazás indításához.
+    if(!appleMobile||standalone)history.replaceState(null,'',location.pathname);
   } catch {fail('Az indítóadatokat nem sikerült betölteni. A Beállításokban JSON-mentést is megnyithatsz.');}
+}
+function transferPanel(){
+  const target=$('#transfer');
+  const sending=hasData()&&appleMobile&&!standalone;
+  target.hidden=locked||(!sending&&(data.readings.length>=2||hasData()&&!standalone));
+  if(target.hidden)return;
+  target.innerHTML=sending?
+    `<button class="ios-copy" data-act="copy">${svg('upload')}Napló másolása a főképernyőhöz ${svg('chevron-right')}</button>`:
+    `<div class="empty-transfer">
+      <div><h2>${standalone?'A Safariban már van naplód?':'Van már mentett naplód?'}</h2>
+      <p class="sub">${standalone?'A Safariban koppints a „Napló másolása” gombra, majd térj vissza ide.':'Illeszd be a személyes indítólinket vagy a másik böngészőből kimásolt naplót.'}</p></div>
+      <div><button class="primary" data-act="paste">${svg('download')}Napló beillesztése</button>${link('import','Betöltés fájlból')}</div>
+    </div>`;
+}
+async function copyJournal(){
+  const snapshot=JSON.stringify(data);
+  let copied=false;
+  try {
+    await navigator.clipboard.writeText(snapshot);
+    copied=true;
+  }catch{}
+  show(copied?'Napló a vágólapon':'Napló másolása',`
+    ${copied?'':'<p class="info">Jelöld ki az alábbi szöveget és válaszd a Másolást.</p><textarea id="copy-text" aria-label="Napló másolása" readonly></textarea>'}
+    <p class="info">Nyisd meg az Áramnaplót a főképernyőn lévő ikonnal, és koppints a <b>Napló beillesztése</b> gombra. Engedélyezd a beillesztést, ha az iPhone rákérdez.</p>
+    <p class="info">Ha még nincs ikonod, a Safari Megosztás menüjében válaszd a Főképernyőhöz adást.</p>
+    <p class="hint">A másolat ${data.readings.length} leolvasást és ${data.bills.length} számlát tartalmaz. Kezeld bizalmasan. Ez egyszeri átvitel, a további állásokat az ikonból rögzítsd.</p>
+    <button class="primary spaced" data-act="close">Rendben</button>`);
+  if(!copied){
+    const area=$('#copy-text');area.value=snapshot;area.focus();area.select();
+  }
+}
+function offerMerge(incoming){
+  let result;
+  try {result=Energy.combine(data,incoming);}
+  catch{
+    pending=null;
+    show('Eltérő naplók',`<p class="info">Az összevonás átfedő számlát vagy csökkenő óraállást eredményezne. Az itteni napló változatlan. Ellenőrizd a bejegyzéseket mindkét helyen.</p>
+      ${link('json','Jelenlegi napló mentése','download')}`);
+    return;
+  }
+  pending=result.state;
+  const added=pending.readings.length-data.readings.length;
+  const addedBills=pending.bills.length-data.bills.length;
+  show('Naplók egyesítése',`<p class="info">Az itteni ${data.readings.length} leolvasás és ${data.bills.length} számla megmarad. Hozzáadunk ${added} leolvasást és ${addedBills} számlát, és átvesszük a hiányzó számlaösszegeket és éves jelöléseket.</p>
+    ${result.conflicts?`<p class="warning">${result.conflicts} eltérő bejegyzésnél az itt tárolt értéket tartjuk meg.</p>`:''}
+    ${line('Legutóbbi állás',pending.readings.length?kwh(pending.readings.at(-1).value,3):'–')}
+    <div class="actions"><button class="outline" data-act="close">Mégse</button>
+    <button class="primary" data-act="confirm">Egyesítés</button></div>`);
+}
+function importText(text){
+  let incoming;
+  try{incoming=decodeJournal(text);}catch{throw Error('Érvénytelen napló. Másold ki újból a teljes naplót vagy az indítólinket.');}
+  if(!incoming.readings.length&&!incoming.bills.length)throw Error('A beillesztett napló üres.');
+  if(hasData()){offerMerge(incoming);return;}
+  if(stored){pending=incoming;confirmRestore();return;}
+  persist(incoming);setMonth(latestMonth());scrollToCard('overview');toast('Napló átvéve');
+}
+async function pasteJournal(){
+  let pasted;
+  try{pasted=await navigator.clipboard.readText();}catch{}
+  let message='';
+  if(pasted){
+    try{importText(pasted);return;}catch(e){message=e.message;}
+  }
+  show('Napló beillesztése',`<p class="info">Tartsd nyomva az alábbi mezőt, majd válaszd a Beillesztést. A személyes indítólinket is használhatod.</p>
+    <form class="form" id="paste-form"><textarea aria-label="Kimásolt napló" name="snapshot" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Napló vagy indítólink" required></textarea>
+    ${endForm('Napló betöltése','download')}${link('import','Betöltés fájlból')}`);
+  if(message)fail(message);
+}
+function latestMonth(){
+  const last=data.readings.at(-1);
+  return data.readings.length>=2&&last.date<=today?last.date.slice(0,7):today.slice(0,7);
 }
 function setMonth(next) {
   if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(next)||next<'1900-01'||next>today.slice(0,7))return;
@@ -120,15 +205,16 @@ function setMonth(next) {
 function monthlySummary() {
   const u=model.monthly(m), left=u?Energy.clean(data.monthly-u.amount):null;
   const isNow=m===today.slice(0,7);
+  const recent=!u&&model.list.length>1&&m>latestMonth();
   $('#period').textContent=monthLabel(m);
   $('[data-act=prev]').disabled=m==='1900-01';
   $('[data-act=next]').disabled=isNow;
   const label=u?(u.full?'Havi fogyasztás':'Fogyasztás · '+range(u.start,u.end)):'Havi fogyasztás';
   const last=model.last;
-  const detail=u?(u.exact?'Mért különbség':'Becsült érték'):(last?'Nincs két határoló állás':'Még nincs leolvasás');
+  const detail=recent?'Utolsó mérés · '+date(model.last.date):u?(u.exact?'Mért különbség':'Becsült érték'):(last?'Nincs két határoló állás':'Még nincs leolvasás');
   $('#top').innerHTML=`<div class="total-label">${label}</div>
     <div class="total">${u?num(u.amount):'–'} <span class="unit">kWh</span></div>
-    <button class="detail" data-act="detail">${svg('info')}${detail}${u?' · Napi bontás':''}</button>`;
+    <button class="detail" data-act="${recent?'month':'detail'}" data-id="${recent?latestMonth():m}">${svg('info')}${detail}${u?' · Napi bontás':''}</button>`;
   const limit=kwh(data.monthly);
   const lead=u?.missingStart||left===null?'Havi cél':left<0?limit+' felett':u.full?'Cél alatt ('+limit+')':limit+'-ból maradt';
   const metric=(symbol,label,val)=>`<div><div class="metric-name">${svg(symbol)}${label}</div><strong>${val}</strong></div>`;
@@ -230,6 +316,81 @@ function plan() {
     <p class="hint">Minden jövőbeli keret terv. Az új állások után a napló újraszámolja a még felhasználható mennyiséget.</p>`);
 }
 const line=(label,val)=>`<div class="row line"><span>${label}</span><strong>${val}</strong></div>`;
+const ft=n=>n==null?'–':num(n,0)+' Ft';
+const netLabel=s=>s.net===0?'Nincs várható különbözet':s.net>0?'Várható jóváírás':'Várható ráfizetés';
+const cycle=()=>model.settlement(Math.min(day(today),monthEnd(m)));
+function forintInput(name,title,value,placeholder){
+  return `<label class="field">${title}<span class="money-field"><input name="${name}" inputmode="numeric" value="${value??''}" placeholder="${placeholder}" autocomplete="off" maxlength="13"><span>Ft</span></span></label>`;
+}
+function forintValue(input){
+  const value=input.value.replace(/\s/g,'');
+  if(!value)return null;
+  if(!/^\d{1,9}$/.test(value))throw Error('Egész forintot írj be, ezres elválasztóként szóközt használhatsz.');
+  return Number(value);
+}
+function settlementCard(){
+  const s=cycle(),target=$('#settlement');
+  const head=`<div class="row heading"><h2>Éves elszámolás</h2>${s?link('estimate','Részletek','calculator'):''}</div>`;
+  if(!s){
+    target.innerHTML=head+`<p class="sub">A forintbecsléshez egy éves elszámoló állás és egy későbbi mérés kell.</p>
+    ${model.anchors.length?link('focus-reading','Új állás felvitele'):link('year-mode','Éves leolvasás beállítása')}`;
+    return;
+  }
+  const stat=(label,note,total)=>`<div class="stat"><span>${label}</span><b>${ft(total)}</b><small>${note}</small></div>`;
+  const credits=s.override!=null?'Megadott teljes összeg':s.repeated===null?'Összeg megadása':
+    s.missing===0?s.count+' rögzített számla':s.recorded===s.repeated*s.count?'11 × '+ft(s.repeated):s.count+' számla + '+s.missing+' becsült';
+  target.innerHTML=head+`<button class="estimate" data-act="estimate">
+    <div class="balance ${s.net==null?'neutral':credit(s.net)}">
+      <span class="coin">${svg(s.net<0?'triangle-alert':'scale')}</span>
+      <div><span>${s.net==null?'Részszámlák hiányoznak':netLabel(s)}</span>
+        <b>${s.net==null?'Összeg megadása':'≈ '+ft(Math.abs(s.net))}</b></div>
+    </div>
+    ${stat('Részszámlák',credits,s.credit)}
+    ${stat('Becsült éves díj',kwh(s.amount)+' alapján',s.cost)}
+    <div class="stat closing"><span>${s.closed?'Leolvasás':'Tervezett zárás'}</span><b>${date(s.end,true)}</b><small>Utolsó adat · ${date(s.seen)}</small></div>
+    ${svg('chevron-right')}</button>`;
+}
+function estimate(){
+  const s=cycle();
+  if(!s)return;
+  const t=Energy.tariff;
+  const parts=s.repeated==null?'Rögzíts egy részszámlát vagy add meg az éves összeget.':
+    s.count+' rögzített részszámla ('+ft(s.recorded)+')'+(s.missing?' + '+s.missing+' × '+ft(s.repeated)+' a legutóbbi alapján':'')+'.';
+  show('Éves elszámolás',`
+    <p class="sub">${range(s.start+1,s.end,true)}${s.closed?'':' · terv'}</p>
+    ${s.net==null?'':`<div class="notice ${credit(s.net)}">${svg('scale')}<span>${netLabel(s)} <b>≈ ${ft(Math.abs(s.net))}</b></span></div>`}
+    ${line('Fogyasztás · '+date(s.seen),kwh(s.consumed))}
+    ${line('Napi átlag',kwh(s.avg,2))}
+    ${line(s.closed?'Éves fogyasztás':'Várható éves fogyasztás',kwh(s.amount))}
+    ${line('Becsült éves díj alapdíjjal',ft(s.cost))}
+    ${line(s.override!=null?'Megadott részszámlaösszeg':'Becsült részszámlák együtt',ft(s.credit))}
+    <p class="hint">${s.override!=null?'A kézzel megadott összeg érvényes erre az évre.':parts} A becslés minden részszámlát befizetettnek tekint.</p>
+    ${option('payments','pencil','Részszámlák pontosítása','Az egész elszámolási évre jutó összeg megadása')}
+    <div class="help"><h3>OPUS TITÁSZ · A1</h3>
+      <p>${kwh(s.amount-s.high)} × ${num(t.low,3)} Ft/kWh</p>
+      ${s.high>0?`<p>${kwh(s.high)} × ${num(t.high,3)} Ft/kWh</p>`:''}
+      <p>Alapdíj · 12 × ${num(t.base,3)} Ft</p>
+    </div>
+    ${data.next&&day(data.next.start)>s.start&&day(data.next.start)<=s.end+30&&!s.closed?'<p class="hint">A számla szerint a következő leolvasás várható ideje '+range(day(data.next.start),day(data.next.end),true)+'</p>':''}
+    <p class="hint">Az éves leolvasás óta mért napi átlagot vetítjük a zárásig. A kedvezményes ${kwh(t.limit)} éves mennyiséget időarányosan, augusztus 1-jén újrakezdve számoljuk. Felette ${num(t.high,3)} Ft/kWh a bruttó díj.</p>
+    <p class="hint">A zárás napja, az árak, a kerekítés és a tényleges befizetések módosíthatják az elszámolást. A jóváírás a következő számlákat is csökkentheti.</p>`);
+}
+function payments(){
+  const s=cycle();
+  if(!s)return;
+  show('Részszámlák pontosítása',`<p class="info">${range(s.start+1,s.end,true)}<br>
+    Add össze az erre az időszakra jutó összes befizetett és még várható részszámlát. Az év végi elszámolószámlát hagyd ki.</p>
+    <form class="form" id="payments" data-old="${iso(s.start)}">
+    ${forintInput('creditFt','Teljes éves részszámlaösszeg',s.override,s.estimated??'Összeg')}
+    <small class="muted">Üresen hagyva a rögzített számlákat használjuk${s.estimated==null?'':'. Automatikus becslés ≈ '+ft(s.estimated)}. A kézi összeg új számla felvitelekor is érvényben marad.</small>
+    ${endForm('Összeg mentése')}`);
+}
+function savePayments(f){
+  const totalFt=forintValue(f.elements.creditFt), start=f.dataset.old;
+  const credits=(data.credits||[]).filter(c=>c.start!==start);
+  if(totalFt!=null)credits.push({start,totalFt});
+  persist({...data,credits});render();estimate();
+}
 function invoiceCard() {
   const bills=data.bills;
   const defaultBill=bills.filter(b=>b.end.slice(0,7)<=m).at(-1)||bills.at(0);
@@ -254,6 +415,7 @@ function invoiceCard() {
       ${row('Fogyasztás',num(invoiced,3),measured?.full?est(measured)+num(measured.amount):'–')}
     </div>
     <div class="notice ${difference===null?'neutral':credit(-difference)}">${svg(difference===null?'info':difference>0?'triangle-alert':'circle-check')}<b>${difference!==null?est(measured):''}${cmp}</b></div>
+    <button class="bill-price row" data-act="edit-bill" data-id="${b.start}"><span>${b.totalFt==null?'Becsült részszámla':'Részszámla összege'}</span><b>${ft(Energy.installment(b))} ${svg('pencil')}</b></button>
     <p class="hint">${difference===null?'A teljes összevetéshez mindkét határhoz kell mérés.':closingDiff!==null?'A záróállás eltérése <strong>'+est(to)+sign(closingDiff)+kwh(closingDiff)+'</strong>.':''}
     ${(from&&!from.exact)||(to&&!to.exact)?'Az ≈ a leolvasásokból visszaosztott becslést jelöli.':''}</p>`;
 }
@@ -337,7 +499,7 @@ function logCard() {
 }
 function render(){
   model=Energy.model(data);
-  monthlySummary();drawEntry();annualCard();invoiceCard();monthsCard();logCard();
+  transferPanel();monthlySummary();drawEntry();settlementCard();annualCard();invoiceCard();monthsCard();logCard();
 }
 function editBill(id){
   const b=data.bills.find(b=>b.start===id);
@@ -350,12 +512,13 @@ function editBill(id){
     <div class="pair">${dateInput('start','Első nap',begin,'2199-12-31')}${dateInput('end','Utolsó nap',end,'2199-12-31')}</div>
     ${amountInput('open','Induló állás',b?.open??p?.close??'')}
     ${amountInput('close','Záró állás',b?.close??'')}
-    <small class="muted">Az ezreseket szóközzel vagy elválasztó nélkül írd be. A vessző és a pont tizedesjelet jelent.</small>
+    ${forintInput('totalFt','Bruttó összeg (opcionális)',b?.totalFt,'Automatikus')}
+    <small class="muted">Ha az összeg üres, az A1 díjjal becsüljük meg a részszámlát. Az ezreseket szóközzel vagy elválasztó nélkül írd be. A vessző és a pont tizedesjelet jelent.</small>
     ${endForm('Számla mentése','check',b?'delete-bill':null)}`);
 }
 function saveBill(f){
   const start=f.elements.start.value, end=f.elements.end.value, open=decimal(f.elements.open.value), close=decimal(f.elements.close.value);
-  const b={start,end,open,close};
+  const b={start,end,open,close,totalFt:forintValue(f.elements.totalFt)};
   persist({...data,bills:[...data.bills.filter(item=>item.start!==f.dataset.old),b]});
   selectedBill=b.start;logKind='bill';render();
   modal.close();scrollToCard('bill');toast('Részszámla mentve');
@@ -393,11 +556,15 @@ function settings(){
       <small class="muted">Az éves cél ennek a tizenkétszerese. A változás a teljes naplóra vonatkozik. A rögzített számlák megmaradnak.</small>
       ${endForm('Cél mentése')}
     ${option('year-mode','calendar-range','Éves időszak',data.mode==='meter'?'Éves leolvasás szerint':'Január 1-jétől')}
+    ${hasData()?option('copy','upload','Napló másolása','Átvitel a főképernyőről induló alkalmazásba'):''}
+    ${option('paste','download','Napló beillesztése','Másik böngészőből vagy személyes indítólinkből')}
     ${option('backup','database','Mentés és visszaállítás','Fájl letöltése, betöltése vagy CSV-export')}
     ${option('method','calculator','Számítások','Napi átlag, tartalék és számlák összehasonlítása')}`);
 }
 function backup(){
   show('Mentés és visszaállítás',`<p class="info">A bejegyzések csak ebben a böngészőben maradnak meg. Készíts mentést a webhelyadatok törlése vagy készülékváltás előtt. A fájlt bizalmasan kezeld.</p>
+    ${hasData()?option('copy','upload','Napló másolása','Átvitel a főképernyőre vagy másik böngészőbe'):''}
+    ${option('paste','download','Napló beillesztése','Vágólapról vagy indítólinkből')}
     ${option('json','file-down','Biztonsági mentés','Minden leolvasás, számla és beállítás egy JSON-fájlban')}
     ${option('import','upload','Mentés betöltése','Ellenőrzés és jóváhagyás után lecseréli az itteni adatokat.')}
     ${option('csv','file-spreadsheet','Leolvasások exportálása','CSV-fájl táblázatkezelőhöz')}`);
@@ -409,7 +576,7 @@ function download(name,text,type) {
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 }
 function confirmRestore(){
-  show('Mentés betöltése',`<p>A fájlban ${pending.readings.length} leolvasás és ${pending.bills.length} számla van. A havi cél ${kwh(pending.monthly)}.</p>
+  show('Mentés betöltése',`<p>A mentésben ${pending.readings.length} leolvasás és ${pending.bills.length} számla van. A havi cél ${kwh(pending.monthly)}.</p>
     <p class="info spaced">Betöltéskor a jelenlegi napló és a beállítások lecserélődnek.</p>
     ${link('json','Jelenlegi napló mentése','download')}
     <div class="actions"><button class="outline" data-act="close">Mégse</button><button class="primary" data-act="confirm">Betöltés</button></div>`);
@@ -444,6 +611,10 @@ document.addEventListener('click',ev=>{
       case 'table-year':viewYear+=+id;monthsCard();break;
       case 'detail':monthDetails(id||m);break;
       case 'plan':plan();break;
+      case 'estimate':estimate();break;
+      case 'payments':payments();break;
+      case 'copy':copyJournal();break;
+      case 'paste':pasteJournal();break;
       case 'year-mode':modeMenu();break;
       case 'meter-mode':
         if(!model.anchors.length) {
@@ -470,7 +641,7 @@ document.addEventListener('click',ev=>{
           return [r.date,formatAmount(r.value),r.annual?'Igen':'Nem',days,a?formatAmount(Energy.clean(r.value-a.value)):'',a?formatAmount(+((r.value-a.value)/days).toFixed(3)):''].join(';');
         }).join('\r\n'),'text/csv');close();break;
       case 'import':$('#restore').click();break;
-      case 'confirm':if(pending){persist(pending);pending=null;$('#entry-form').replaceChildren();setMonth(today.slice(0,7));scrollToCard('overview');toast('Napló betöltve');}break;
+      case 'confirm':if(pending){persist(pending);pending=null;$('#entry-form').replaceChildren();setMonth(latestMonth());scrollToCard('overview');toast('Napló betöltve');}break;
       case 'close':close();break;
     }
   } catch(e){fail(e.message);}
@@ -499,6 +670,8 @@ document.addEventListener('submit',ev=>{
   const f=ev.target;
   try{
     if(f.id==='bill-form')saveBill(f);
+    if(f.id==='payments')savePayments(f);
+    if(f.id==='paste-form')importText(f.elements.snapshot.value);
     if(f.id==='limit-form'){
       const monthly=decimal(f.elements.monthly.value);
       if(monthly<1||monthly>999999)throw Error('A havi cél 1 és 999 999 kWh közé essen.');
@@ -521,7 +694,7 @@ $('#restore').addEventListener('change',async ev=>{
 function rollDay(){
   const next=localToday();
   if(next===today)return;
-  if(m===today.slice(0,7)){m=next.slice(0,7);viewYear=+m.slice(0,4);}
+  if(m===today.slice(0,7)&&data.readings.length<2){m=next.slice(0,7);viewYear=+m.slice(0,4);}
   const input=$('#entry-form input[name=date]');
   input.max=next;
   if(input.value===today)input.value=next;
@@ -534,6 +707,6 @@ window.addEventListener('storage',e=>{
 });
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)rollDay();});
 setInterval(rollDay,60000);
-window.addEventListener('hashchange',()=>{readSeed();render();});
-load();readSeed();render();
-if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{});
+window.addEventListener('hashchange',()=>{readSeed();setMonth(latestMonth());});
+load();readSeed();m=latestMonth();viewYear=+m.slice(0,4);render();
+if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});

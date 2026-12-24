@@ -9,6 +9,9 @@
   <title>Áramnapló – Villanyóra és fogyasztás</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg">
   <link rel="apple-touch-icon" href="./icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Áramnapló">
+  <meta name="mobile-web-app-capable" content="yes">
   <link rel="manifest" href="./manifest.json">
   <link rel="preload" as="font" href="manrope.woff2" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="common.css">
@@ -184,6 +187,7 @@
   <main class="wrap">
     <h1 class="sr">Áramnapló – havi és éves áramfogyasztás</h1>
     <div id="warning" class="warning" role="alert" hidden></div>
+    <section id="transfer" hidden aria-label="Napló átvitele"></section>
     <div id="grid">
       <section id="overview" class="summary" aria-label="Havi fogyasztás">
         <div class="period">
@@ -199,6 +203,7 @@
         <div id="last"></div>
         <div id="entry-form"></div>
       </section>
+      <section class="card" id="settlement" aria-label="Éves elszámolás forintban"></section>
       <section class="card annual" id="annual" aria-label="Éves összesítés"></section>
       <section class="card bill" id="bill" aria-label="Szolgáltatói becslés"></section>
       <section id="months" class="card" aria-label="Havi bontás"></section>

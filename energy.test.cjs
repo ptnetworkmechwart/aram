@@ -76,3 +76,64 @@ test('Érvénytelen, csökkenő vagy ismételt állások kiszűrése',()=>{
   assert.throws(()=>journal([['2025-01-01',-1]]));
   assert.doesNotThrow(()=>journal([['2025-01-01',64.8],['2025-01-02',64.8]]));
 });
+
+const sampleBill={start:'2025-03-01',end:'2025-03-31',open:500,close:600};
+const sampleCycle=()=>({...journal([['2025-01-31',500,true],['2025-05-11',900]]),bills:[sampleBill]});
+test('Az A1 díjsorok külön kerekítése és a megadott számlaösszeg elsőbbsége',()=>{
+  assert.equal(E.installment(sampleBill),Math.round((439+339+2001+121)*1.27));
+  assert.equal(E.installment({...sampleBill,totalFt:3333}),3333);
+  assert.equal(E.installment({...sampleBill,totalFt:0}),0);
+  assert.throws(()=>verify({...sampleCycle(),bills:[{...sampleBill,totalFt:-1}]}));
+  assert.throws(()=>verify({...sampleCycle(),credits:[{start:'2025-01-31',totalFt:4.7}]}));
+});
+test('A vetítés a leolvasási évet követi, 11 részszámla és 12 alapdíj mellett',()=>{
+  const state=sampleCycle();
+  const s=model(state).settlement(day('2025-05-20'));
+  close(s.avg,4);close(s.amount,1460);close(s.high,0);
+  assert.equal(s.cost,Math.round(1460*35.293+153.035*12));
+  assert.equal(s.credit,11*E.installment(sampleBill));
+  assert(s.net<0);
+  assert.deepEqual(model({...state,mode:'calendar',monthly:10}).settlement(day('2025-05-20')),s);
+  const c={start:'2025-01-31',totalFt:s.cost+500};
+  assert.equal(model(verify({...state,credits:[c]})).settlement(day('2025-05-20')).net,500);
+  assert.equal(model({...state,credits:[{...c,totalFt:0}]}).settlement(day('2025-05-20')).net,-s.cost);
+});
+test('A korábbi ciklus számláit kizárja, a hiányzókhoz a legutóbbit ismétli',()=>{
+  const bills=[{start:'2024-12-01',end:'2024-12-31',open:0,close:50,totalFt:3700},
+    {...sampleBill,totalFt:4000},{start:'2025-04-01',end:'2025-04-30',open:600,close:710,totalFt:4100}];
+  const s=model(verify({...sampleCycle(),bills})).settlement(day('2025-05-11'));
+  assert.equal(s.credit,4000+10*4100);
+  assert.equal(s.missing,9);
+});
+test('A kedvezmény augusztusi váltásakor a megmaradt keret nem vihető át',()=>{
+  const state=journal([['2024-01-31',0,true],['2024-07-31',1820],['2025-01-31',1820,true]]);
+  const s=model(state).settlement(day('2025-01-31'));
+  close(s.high,1820-2523*182/366);
+  assert.equal(s.cost,Math.round(1820*35.293+s.high*(70.104-35.293)+12*153.035));
+  assert(s.closed);
+});
+test('Új leolvasási évre nem öröklődik a megadott összeg',()=>{
+  const state=verify({...sampleCycle(),readings:[...sampleCycle().readings,
+    {date:'2026-02-02',value:2100,annual:true},{date:'2026-02-03',value:2101,annual:false}],
+    credits:[{start:'2025-01-31',totalFt:56000}]});
+  const p=model(state);
+  assert.equal(p.settlement(day('2026-02-02')).amount,1600);
+  assert.equal(p.settlement(day('2026-02-02')).credit,56000);
+  assert.equal(p.settlement(day('2026-02-03')).credit,null);
+  assert.equal(p.settlement(day('2026-02-03')).net,null);
+});
+test('Mérés vagy éves nyitóállás híján nincs kitalált forintbecslés',()=>{
+  for(const points of [[],[['2025-01-01',10,true]],[['2025-01-01',10],['2025-03-01',400]]])
+    assert.equal(model(journal(points)).settlement(day('2025-12-01')),null);
+});
+test('Két helyi napló egyesítése megőrzi az új és az eltérő helyi adatokat',()=>{
+  const orig=sampleCycle();
+  const updated=verify({...journal([['2025-05-11',901],['2025-05-16',933]]),
+    bills:[{...sampleBill,totalFt:3650}]});
+  const {state,conflicts}=E.combine(updated,orig);
+  assert.equal(conflicts,1);
+  assert.equal(state.bills[0].totalFt,3650);
+  assert.deepEqual(state.readings.map(r=>r.value),[500,901,933]);
+  assert.equal(state.readings[0].annual,true);
+  assert.throws(()=>E.combine(updated,journal([['2025-05-14',20]])));
+});
